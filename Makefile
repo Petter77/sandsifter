@@ -32,10 +32,12 @@
 all: injector
 
 injector: injector.o
-	$(CC) $(CFLAGS) $< -O3 -Wall -l:libcapstone.a -o $@ -pthread
+	$(CC) $(CFLAGS) $< -O3 -Wall -no-pie -lcapstone -o $@ -pthread
 
+# the injector embeds absolute addresses of globals in inline asm, so it must
+# not be built as a position independent executable
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@ -Wall
+	$(CC) $(CFLAGS) -fno-pie -c $< -o $@ -Wall
 
 clean:
 	rm *.o injector
