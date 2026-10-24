@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 
 # instruction injector frontend
 
@@ -106,6 +106,9 @@ class Tee(object):
     def write(self, data):
         self.file.write(data)
         self.stdout.write(data)
+    def flush(self):
+        self.file.flush()
+        self.stdout.flush()
 
 # capstone disassembler
 md = None
@@ -117,7 +120,7 @@ def disas_capstone(b):
         else:
             md = Cs(CS_ARCH_X86, CS_MODE_32)
     try:
-        (address, size, mnemonic, op_str) = md.disasm_lite(b, 0, 1).next()
+        (address, size, mnemonic, op_str) = next(md.disasm_lite(b, 0, 1))
     except StopIteration:
         mnemonic="(unk)"
         op_str=""
@@ -129,14 +132,14 @@ def disas_capstone(b):
 # the output difficult.  really only useful with the -P0 flag to disallow
 # prefixes)
 def disas_ndisasm(b):
-    b = ''.join('\\x%02x' % ord(c) for c in b)
+    b = ''.join('\\x%02x' % c for c in b)
     if arch == "64":
         dis, errors = subprocess.Popen("echo -ne '%s' | ndisasm -b64 - | head -2" % b,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True).communicate()
     else:
         dis, errors = subprocess.Popen("echo -ne '%s' | ndisasm -b32 - | head -2" % b,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True).communicate()
-    dis = dis.split("\n")
+    dis = dis.decode().split("\n")
     extra = dis[1]
     dis = dis[0].split(None, 4)
     if extra.strip()[0] == '-':
@@ -154,7 +157,7 @@ def disas_ndisasm(b):
         mnemonic = "(unk)"
         insn = ""
         op_str = ""
-    size = len(insn)/2
+    size = len(insn)//2
 
     return (mnemonic, op_str, size)
 
@@ -163,7 +166,7 @@ def disas_ndisasm(b):
 # the output difficult.  really only useful with the -P0 flag to disallow
 # prefixes)
 def disas_objdump(b):
-    with open("/dev/shm/shifter", "w") as f:
+    with open("/dev/shm/shifter", "wb") as f:
         f.write(b)
     if arch == "64":
         dis, errors = subprocess.Popen("objdump -D --insn-width=256 -b binary \
@@ -173,7 +176,7 @@ def disas_objdump(b):
         dis, errors = subprocess.Popen("objdump -D --insn-width=256 -b binary \
                 -mi386 /dev/shm/shifter | head -8 | tail -1",
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=True).communicate()
-    dis = dis[6:] # address
+    dis = dis.decode()[6:] # address
     raw = dis[:256*3].replace(" ","")
     dis = dis[256*3:].strip().split(None, 2)
     mnemonic = dis[0]
@@ -185,15 +188,14 @@ def disas_objdump(b):
         mnemonic = "(unk)"
         insn = ""
         op_str = ""
-    size = len(raw)/2
+    size = len(raw)//2
     return (mnemonic, op_str, size)
 
 def cstr2py(s):
-    return ''.join([chr(x) for x in s])
+    return bytes(s)
 
-# targeting python 2.6 support
 def int_to_comma(x):
-    if type(x) not in [type(0), type(0L)]:
+    if not isinstance(x, int):
         raise TypeError("Parameter must be an integer.")
     if x < 0:
         return '-' + int_to_comma(-x)
@@ -205,9 +207,9 @@ def int_to_comma(x):
 
 def result_string(insn, result):
     s = "%30s %2d %2d %2d %2d (%s)\n" % (
-            hexlify(insn), result.valid,
+            insn.hex(), result.valid,
             result.length, result.signum,
-            result.sicode, hexlify(cstr2py(result.raw_insn)))
+            result.sicode, cstr2py(result.raw_insn).hex())
     return s
 
 class Injector:
@@ -232,7 +234,7 @@ class Injector:
             shell=True,
             stdout=subprocess.PIPE,
             stdin=subprocess.PIPE,
-            preexec_fn=os.setsid
+            start_new_session=True
             )
         
     def stop(self):
@@ -396,12 +398,12 @@ class Gui:
             self.COLOR_GREEN = curses.COLOR_GREEN
             '''
 
-            for i in xrange(0, self.GRAYS):
+            for i in range(0, self.GRAYS):
                 curses.init_color(
                         self.GRAY_BASE + i,
-                        i * 1000 / (self.GRAYS - 1),
-                        i * 1000 / (self.GRAYS - 1),
-                        i * 1000 / (self.GRAYS - 1)
+                        i * 1000 // (self.GRAYS - 1),
+                        i * 1000 // (self.GRAYS - 1),
+                        i * 1000 // (self.GRAYS - 1)
                         )
                 curses.init_pair(
                         self.GRAY_BASE + i,
@@ -416,7 +418,7 @@ class Gui:
             self.COLOR_RED = curses.COLOR_RED
             self.COLOR_GREEN = curses.COLOR_GREEN
 
-            for i in xrange(0, self.GRAYS):
+            for i in range(0, self.GRAYS):
                 curses.init_pair(
                         self.GRAY_BASE + i,
                         self.COLOR_WHITE,
@@ -436,10 +438,10 @@ class Gui:
             return curses.color_pair(self.WHITE)
 
     def box(self, window, x, y, w, h, color):
-        for i in xrange(1, w - 1):
+        for i in range(1, w - 1):
             window.addch(y, x + i, curses.ACS_HLINE, color)
             window.addch(y + h - 1, x + i, curses.ACS_HLINE, color)
-        for i in xrange(1, h - 1):
+        for i in range(1, h - 1):
             window.addch(y + i, x, curses.ACS_VLINE, color)
             window.addch(y + i, x + w - 1, curses.ACS_VLINE, color)
         window.addch(y, x, curses.ACS_ULCORNER, color)
@@ -448,13 +450,13 @@ class Gui:
         window.addch(y + h - 1, x + w - 1, curses.ACS_LRCORNER, color)
 
     def bracket(self, window, x, y, h, color):
-        for i in xrange(1, h - 1):
+        for i in range(1, h - 1):
             window.addch(y + i, x, curses.ACS_VLINE, color)
         window.addch(y, x, curses.ACS_ULCORNER, color)
         window.addch(y + h - 1, x, curses.ACS_LLCORNER, color)
 
     def vaddstr(self, window, x, y, s, color):
-        for i in xrange(0, len(s)):
+        for i in range(0, len(s)):
             window.addch(y + i, x, s[i], color)
 
     def draw(self):
@@ -465,7 +467,7 @@ class Gui:
             left = self.sx + self.INDENT
             top = self.sy
             top_bracket_height = self.T.IL
-            top_bracket_middle = self.T.IL / 2
+            top_bracket_middle = self.T.IL // 2
             mne_width = 10
             op_width = 45
             raw_width = (16*2)
@@ -485,7 +487,7 @@ class Gui:
                         mnemonic,
                         op_str,
                         self.T.r.length,
-                        "%s" % hexlify(synth_insn)
+                        "%s" % synth_insn.hex()
                     )
                 )
 
@@ -590,7 +592,7 @@ class Gui:
                     "%s" % (int_to_comma(self.T.ic)), self.gray(1))
             # render rate
             self.stdscr.addstr(top + top_bracket_height + 3, left, 
-                    "  %d/s%s" % (rate, " " * min(rate / self.RATE_FACTOR, 100)), curses.A_REVERSE)
+                    "  %d/s%s" % (rate, " " * min(rate // self.RATE_FACTOR, 100)), curses.A_REVERSE)
             # render artifact count
             self.stdscr.addstr(top + top_bracket_height + 4, left, "#", self.gray(.5))
             self.stdscr.addstr(top + top_bracket_height + 4, left + 2, 
@@ -606,7 +608,7 @@ class Gui:
                 try:
                     for (i, r) in enumerate(self.T.al):
                         y = top_bracket_height + 5 + i
-                        insn_hex = hexlify(cstr2py(r.raw_insn))
+                        insn_hex = cstr2py(r.raw_insn).hex()
 
                         # unexplainable hack to remove some of the unexplainable
                         # flicker on my console.  a bug in ncurses?  doesn't
@@ -661,7 +663,7 @@ class Gui:
             (self.maxy,self.maxx) = self.stdscr.getmaxyx()
 
             self.sx = 1
-            self.sy = max((self.maxy + 1 - (self.T.IL + self.T.UL + 5 + 2))/2, 0)
+            self.sy = max((self.maxy + 1 - (self.T.IL + self.T.UL + 5 + 2))//2, 0)
 
             self.checkkey()
 
@@ -674,7 +676,7 @@ class Gui:
                 self.ticks = self.ticks + 1
                 if self.ticks & self.TICK_MASK == 0:
                     with open(TICK, 'w') as f:
-                        f.write("%s" % hexlify(synth_insn))
+                        f.write("%s" % synth_insn.hex())
 
             time.sleep(self.TIME_SLICE)
 
@@ -732,7 +734,7 @@ def cleanup(gui, poll, injector, ts, tests, command_line, args):
 
     if args.save:
         with open(LAST, "w") as f:
-            f.write(hexlify(cstr2py(tests.r.raw_insn)))
+            f.write(cstr2py(tests.r.raw_insn).hex())
 
     sys.exit(0)
 
@@ -789,12 +791,12 @@ def main():
     if "--" in injector_args: injector_args.remove("--")
 
     if not args.len and not args.unk and not args.dis and not args.ill:
-        print "warning: no search type (--len, --unk, --dis, --ill) specified, results will not be recorded."
-        raw_input()
+        print("warning: no search type (--len, --unk, --dis, --ill) specified, results will not be recorded.")
+        input()
 
     if args.resume:
         if "-i" in injector_args:
-            print "--resume is incompatible with -i"
+            print("--resume is incompatible with -i")
             sys.exit(1)
 
         if os.path.exists(LAST):
@@ -802,7 +804,7 @@ def main():
                 insn = f.read()
                 injector_args.extend(['-i',insn])
         else:
-            print "no resume file found"
+            print("no resume file found")
             sys.exit(1)
 
     if not os.path.exists(OUTPUT):
@@ -814,7 +816,7 @@ def main():
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE
                 ).communicate()
-    arch = re.search(r".*(..)-bit.*", injector_bitness).group(1)
+    arch = re.search(r".*(..)-bit.*", injector_bitness.decode()).group(1)
 
     ts = ThreadState()
     signal.signal(signal.SIGINT, exit_handler)

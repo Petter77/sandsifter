@@ -15,7 +15,7 @@ objdump -D -b binary -mi386 -Mx86-64 temp.bin
 echo
 echo "=== capstone ==="
 echo
-python capstone_64.py $1
+python3 capstone_64.py $1
 
 rm temp.bin
 
