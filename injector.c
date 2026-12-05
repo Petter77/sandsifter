@@ -75,6 +75,13 @@ csh capstone_handle;
 cs_insn *capstone_insn;
 #endif
 
+/* skipscan needs the operand layout (offsets of the displacement and immediate
+ * fields), so it uses its own capstone handle with detail mode enabled; the
+ * handle above stays without detail so that the other modes are not slowed
+ * down */
+csh skipscan_handle;
+cs_insn *skipscan_insn;
+
 /* 32 vs 64 */
 
 #if __x86_64__
@@ -162,7 +169,7 @@ state_t inject_state={
 
 #define USE_TF true /* leave true, except when synthesizing some specific instructions */
 
-typedef enum { BRUTE, RAND, TUNNEL, DRIVEN } search_mode_t;
+typedef enum { BRUTE, RAND, TUNNEL, DRIVEN, SKIPSCAN } search_mode_t;
 search_mode_t mode=TUNNEL;
 
 void* packet_buffer;
@@ -368,6 +375,11 @@ bool move_next_range(void);
 extern char debug, resume, preamble_start, preamble_end;
 static int expected_length;
 
+/* set when the current candidate was rejected (blacklist, prefix rules) before
+ * being executed, so the result buffer still holds the result of an earlier
+ * candidate */
+static bool candidate_skipped=false;
+
 void sync_fprintf(FILE* f, const char *format, ...)
 {
 	va_list args;
@@ -507,6 +519,7 @@ bool move_next_range(void)
 			break;
 		case BRUTE:
 		case TUNNEL:
+		case SKIPSCAN:
 			pthread_mutex_lock(pool_mutex);
 			search_range.started=false;
 			if (memcmp(range_marker->bytes, total_range.end.bytes,
@@ -950,6 +963,186 @@ void init_inj(const insn_t* new_insn)
 	inj.last_len=-1;
 }
 
+/* search strategies */
+
+/* advance the depth byte, carrying into shallower bytes on overflow; a carry
+ * moves the search one level up (skipscan: mechanism 2) */
+void dfs_increment(void)
+{
+	inj.i.bytes[inj.index]++;
+
+	while (inj.index>=0 && inj.i.bytes[inj.index]==0) {
+		inj.index--;
+		if (inj.index>=0) {
+			inj.i.bytes[inj.index]++;
+		}
+		/* new tunnel level, reset length */
+		inj.last_len=-1;
+	}
+}
+
+/* original sandsifter tunneling */
+void tunnel_next(void)
+{
+	if (!search_range.started) {
+		init_inj(&search_range.start);
+		inj.index=search_range.start.len;
+	}
+	else {
+		/* not a perfect algorithm; should really look at length
+		 * patterns of oher bytes at current index, not "last" length;
+		 * also situations in which this may not dig deep enough, should
+		 * really be looking at no length changes for n bytes, not just
+		 * last byte.  but it's good enough for now. */
+
+		/* if the last iteration changed the instruction length, go deeper */
+		/* but not if we're already as deep as the instruction goes */
+		//TODO: should also count a change in the signal as a reason to
+		//go deeper
+		if (result.length!=inj.last_len && inj.index<result.length-1) {
+			inj.index++;
+		}
+		inj.last_len=result.length;
+
+		dfs_increment();
+	}
+}
+
+/* skipscan: Wang et al., "A High-Coverage and Efficient Instruction-Level
+ * Testing Approach for x86 Processors", IEEE TC 72(11), 2023.
+ *
+ * depth first search like tunneling, with:
+ * - prefix combinations restricted by the optimized combination algorithm
+ *   (algorithm 1): legacy prefixes without repeats and in ascending order,
+ *   at most one rex prefix and only directly before the opcode, at most
+ *   max_prefix (-P, the paper uses 4) prefixes in total
+ * - mechanism 1: go one level deeper when the instruction length changes, but
+ *   not past the instruction length and not past the first byte of the
+ *   displacement / immediate field
+ * - mechanism 2: going one level up when the depth byte overflows past 0xff
+ *   (dfs_increment)
+ * - mechanism 3: once the first byte of the displacement reaches the feature
+ *   value 0x01, or the first byte of the immediate reaches 0x02, jump straight
+ *   to 0xff; the operands tested are thus {00,01,ff} and {00,01,02,ff}
+ *
+ * the operand layout comes from capstone and is trusted only when capstone
+ * agrees with the processor on the instruction length; otherwise (reserved or
+ * misdecoded instructions) the search falls back to plain tunneling */
+
+#define SKIPSCAN_DISP_FEATURE 0x01
+#define SKIPSCAN_IMM_FEATURE  0x02
+
+static bool is_legacy_prefix(uint8_t x)
+{
+	return is_prefix(x) && !(x>=0x40 && x<=0x4f);
+}
+
+static bool is_rex_prefix(uint8_t x)
+{
+#if __x86_64__
+	return x>=0x40 && x<=0x4f;
+#else
+	return false;
+#endif
+}
+
+/* constraints 1-5 on the leading run of prefix bytes */
+static bool skipscan_prefix_valid(void)
+{
+	int n=prefix_count();
+	int i;
+
+	if (n>config.max_prefix) {
+		return false; /* constraint 2 */
+	}
+	for (i=0; i<n-1; i++) {
+		if (is_rex_prefix(inj.i.bytes[i])) {
+			return false; /* constraints 1 and 5 */
+		}
+		if (is_legacy_prefix(inj.i.bytes[i+1]) &&
+				inj.i.bytes[i]>=inj.i.bytes[i+1]) {
+			return false; /* constraints 3 and 4 */
+		}
+	}
+	return true;
+}
+
+/* offsets of the first displacement and immediate byte of the executed
+ * candidate, -1 when absent or unknown */
+static void skipscan_operands(int* disp, int* imm)
+{
+	const uint8_t* code=inj.i.bytes;
+	size_t code_size=MAX_INSN_LENGTH;
+	uint64_t address=0;
+
+	*disp=-1;
+	*imm=-1;
+
+	if (!cs_disasm_iter(skipscan_handle, &code, &code_size, &address,
+				skipscan_insn)) {
+		return;
+	}
+	if ((int)address!=result.length) {
+		return;
+	}
+	if (skipscan_insn->detail->x86.encoding.disp_offset) {
+		*disp=skipscan_insn->detail->x86.encoding.disp_offset;
+	}
+	if (skipscan_insn->detail->x86.encoding.imm_offset) {
+		*imm=skipscan_insn->detail->x86.encoding.imm_offset;
+	}
+}
+
+void skipscan_next(void)
+{
+	bool skipped=candidate_skipped;
+	candidate_skipped=false;
+
+	if (!search_range.started) {
+		init_inj(&search_range.start);
+		inj.index=search_range.start.len;
+	}
+	else if (skipped) {
+		/* no feedback for this candidate, move on at the same depth */
+		dfs_increment();
+	}
+	else {
+		int disp, imm;
+		int max_index=result.length-1;
+		bool deeper;
+
+		skipscan_operands(&disp, &imm);
+		if (disp>=0 && disp<max_index) { max_index=disp; }
+		if (imm>=0 && imm<max_index) { max_index=imm; }
+
+		/* mechanism 1 */
+		deeper=result.length!=inj.last_len && inj.index<max_index;
+		inj.last_len=result.length;
+
+		if (deeper) {
+			inj.index++;
+			dfs_increment();
+		}
+		else if (inj.index==disp &&
+				inj.i.bytes[inj.index]==SKIPSCAN_DISP_FEATURE) {
+			inj.i.bytes[inj.index]=0xff; /* mechanism 3 */
+		}
+		else if (inj.index==imm &&
+				inj.i.bytes[inj.index]==SKIPSCAN_IMM_FEATURE) {
+			inj.i.bytes[inj.index]=0xff; /* mechanism 3 */
+		}
+		else {
+			dfs_increment();
+		}
+	}
+
+	/* algorithm 1: only the prefix byte that was just changed can break the
+	 * constraints, so stepping at the current depth is enough */
+	while (inj.index>=0 && !skipscan_prefix_valid()) {
+		dfs_increment();
+	}
+}
+
 bool move_next_instruction(void)
 {
 	int i;
@@ -979,37 +1172,10 @@ bool move_next_instruction(void)
 			}
 			break;
 		case TUNNEL:
-			if (!search_range.started) {
-				init_inj(&search_range.start);
-				inj.index=search_range.start.len;
-			}
-			else {
-				/* not a perfect algorithm; should really look at length
-				 * patterns of oher bytes at current index, not "last" length;
-				 * also situations in which this may not dig deep enough, should
-				 * really be looking at no length changes for n bytes, not just
-				 * last byte.  but it's good enough for now. */
-
-				/* if the last iteration changed the instruction length, go deeper */
-				/* but not if we're already as deep as the instruction goes */
-				//TODO: should also count a change in the signal as a reason to
-				//go deeper
-				if (result.length!=inj.last_len && inj.index<result.length-1) {
-					inj.index++;
-				}
-				inj.last_len=result.length;
-
-				inj.i.bytes[inj.index]++;
-
-				while (inj.index>=0 && inj.i.bytes[inj.index]==0) {
-					inj.index--;
-					if (inj.index>=0) {
-						inj.i.bytes[inj.index]++;
-					}
-					/* new tunnel level, reset length */
-					inj.last_len=-1;
-				}
-			}
+			tunnel_next();
+			break;
+		case SKIPSCAN:
+			skipscan_next();
 			break;
 		case DRIVEN:
 			i=MAX_INSN_LENGTH;
@@ -1038,6 +1204,7 @@ bool move_next_instruction(void)
 				default:
 					assert(0);
 			}
+			candidate_skipped=true;
 			return move_next_instruction();
 		}
 		i++;
@@ -1059,6 +1226,7 @@ bool move_next_instruction(void)
 				default:
 					assert(0);
 			}
+			candidate_skipped=true;
 			return move_next_instruction();
 		}
 		i++;
@@ -1079,6 +1247,7 @@ bool move_next_instruction(void)
 			default:
 				assert(0);
 		}
+		candidate_skipped=true;
 		return move_next_instruction();
 	}
 
@@ -1095,6 +1264,7 @@ bool move_next_instruction(void)
 		case BRUTE:
 			return inj.index>=0;
 		case TUNNEL:
+		case SKIPSCAN:
 			return inj.index>=0;
 		case DRIVEN:
 			return true;
@@ -1113,6 +1283,7 @@ void give_result(FILE* f)
 			switch (mode) {
 				case BRUTE:
 				case TUNNEL:
+				case SKIPSCAN:
 				case RAND:
 				case DRIVEN:
 					sync_fprintf(f, " %s", expected_length==result.length?" ":".");
@@ -1187,7 +1358,7 @@ void give_result(FILE* f)
 
 void usage(void)
 {
-	printf("injector [-b|-r|-t|-d] [-R|-T] [-x] [-0] [-D] [-N]\n");
+	printf("injector [-b|-r|-t|-k|-d] [-R|-T] [-x] [-0] [-D] [-N]\n");
 	printf("\t[-s seed] [-B brute_depth] [-P max_prefix]\n");
 	printf("\t[-i instruction] [-e instruction]\n");
 	printf("\t[-c core] [-X blacklist]\n");
@@ -1197,7 +1368,7 @@ void usage(void)
 void help(void)
 {
 	printf("injector [OPTIONS...]\n");
-	printf("\t[-b|-r|-t|-d] ....... mode: brute, random, tunnel, directed (default: tunnel)\n");
+	printf("\t[-b|-r|-t|-k|-d] .... mode: brute, random, tunnel, skipscan, directed (default: tunnel)\n");
 	printf("\t[-R|-T] ............. output: raw, text (default: text)\n");
 	printf("\t[-x] ................ show tick (default: %d)\n", config.show_tick);
 	printf("\t[-0] ................ allow null dereference (requires sudo) (default: %d)\n", config.enable_null_access);
@@ -1219,7 +1390,7 @@ void init_config(int argc, char** argv)
 	int c, i, j;
 	opterr=0;
 	bool seed_given=false;
-	while ((c=getopt(argc,argv,"?brtdRTx0Ns:DB:P:S:i:e:c:X:j:l:"))!=-1) {
+	while ((c=getopt(argc,argv,"?brtkdRTx0Ns:DB:P:S:i:e:c:X:j:l:"))!=-1) {
 		switch (c) {
 			case '?':
 				help();
@@ -1233,6 +1404,9 @@ void init_config(int argc, char** argv)
 				break;
 			case 't':
 				mode=TUNNEL;
+				break;
+			case 'k':
+				mode=SKIPSCAN;
 				break;
 			case 'd':
 				mode=DRIVEN;
@@ -1437,6 +1611,14 @@ int main(int argc, char** argv)
 	capstone_insn = cs_malloc(capstone_handle);
 #endif
 
+	if (mode==SKIPSCAN) {
+		if (cs_open(CS_ARCH_X86, CS_MODE, &skipscan_handle) != CS_ERR_OK) {
+			exit(1);
+		}
+		cs_option(skipscan_handle, CS_OPT_DETAIL, CS_OPT_ON);
+		skipscan_insn = cs_malloc(skipscan_handle);
+	}
+
 	if (config.enable_null_access) {
 		null_p=mmap(0, PAGE_SIZE, PROT_READ|PROT_WRITE,
 			MAP_FIXED|MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
@@ -1500,6 +1682,11 @@ int main(int argc, char** argv)
 	cs_free(capstone_insn, 1);
 	cs_close(&capstone_handle);
 #endif
+
+	if (mode==SKIPSCAN) {
+		cs_free(skipscan_insn, 1);
+		cs_close(&skipscan_handle);
+	}
 
 	if (config.enable_null_access) {
 		munmap(null_p, PAGE_SIZE);

@@ -146,6 +146,13 @@ Injector flags:
 -t
 	mode: tunneled fuzzing
 
+-k
+	mode: skipscan (Wang et al., IEEE TC 2023): tunneling restricted to
+	ascending, non-repeating legacy prefix combinations with an optional
+	trailing REX prefix (use with -P4 as in the paper), and with only the
+	minimal test set of displacement {00,01,ff} and immediate {00,01,02,ff}
+	first bytes
+
 -d
 	mode: externally directed fuzzing
 
@@ -198,7 +205,7 @@ Injector flags:
 
 ### Keys
 
-m: Mode - change the search mode (brute force, random, or tunnel) for the sifter
+m: Mode - change the search mode (brute force, random, tunnel, or skipscan) for the sifter
 
 q: Quit - exit the sifter
 

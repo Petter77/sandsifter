@@ -55,6 +55,7 @@ class Settings:
     SYNTH_MODE_RANDOM = "r"
     SYNTH_MODE_BRUTE = "b"
     SYNTH_MODE_TUNNEL = "t"
+    SYNTH_MODE_SKIPSCAN = "k"
     synth_mode = SYNTH_MODE_RANDOM
     root = False
     seed = 0
@@ -67,6 +68,8 @@ class Settings:
             self.synth_mode = self.SYNTH_MODE_BRUTE
         elif "-t" in args:
             self.synth_mode = self.SYNTH_MODE_TUNNEL
+        elif "-k" in args:
+            self.synth_mode = self.SYNTH_MODE_SKIPSCAN
         self.args = args
         self.root = (os.geteuid() == 0)
         self.seed = random.getrandbits(32)
@@ -77,6 +80,8 @@ class Settings:
         elif self.synth_mode == self.SYNTH_MODE_RANDOM:
             self.synth_mode = self.SYNTH_MODE_TUNNEL
         elif self.synth_mode == self.SYNTH_MODE_TUNNEL:
+            self.synth_mode = self.SYNTH_MODE_SKIPSCAN
+        elif self.synth_mode == self.SYNTH_MODE_SKIPSCAN:
             self.synth_mode = self.SYNTH_MODE_BRUTE
 
 class Tests:
