@@ -56,6 +56,7 @@ class Settings:
     SYNTH_MODE_BRUTE = "b"
     SYNTH_MODE_TUNNEL = "t"
     SYNTH_MODE_SKIPSCAN = "k"
+    SYNTH_MODE_UISFUZZ = "u"
     synth_mode = SYNTH_MODE_RANDOM
     root = False
     seed = 0
@@ -70,6 +71,8 @@ class Settings:
             self.synth_mode = self.SYNTH_MODE_TUNNEL
         elif "-k" in args:
             self.synth_mode = self.SYNTH_MODE_SKIPSCAN
+        elif "-u" in args:
+            self.synth_mode = self.SYNTH_MODE_UISFUZZ
         self.args = args
         self.root = (os.geteuid() == 0)
         self.seed = random.getrandbits(32)
@@ -82,6 +85,8 @@ class Settings:
         elif self.synth_mode == self.SYNTH_MODE_TUNNEL:
             self.synth_mode = self.SYNTH_MODE_SKIPSCAN
         elif self.synth_mode == self.SYNTH_MODE_SKIPSCAN:
+            self.synth_mode = self.SYNTH_MODE_UISFUZZ
+        elif self.synth_mode == self.SYNTH_MODE_UISFUZZ:
             self.synth_mode = self.SYNTH_MODE_BRUTE
 
 class Tests:

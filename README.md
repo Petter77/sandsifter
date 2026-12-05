@@ -153,6 +153,11 @@ Injector flags:
 	minimal test set of displacement {00,01,ff} and immediate {00,01,02,ff}
 	first bytes
 
+-u
+	mode: uisfuzz (Li et al., IEEE Access 2019): tunneling that skips
+	(or, with -U, samples) the displacement and immediate fields of
+	instructions known to the disassembler
+
 -d
 	mode: externally directed fuzzing
 
@@ -183,6 +188,10 @@ Injector flags:
 -P max_prefix
 	maximum number of prefixes to search
 
+-U samples
+	in uisfuzz search, number of evenly spaced values tested in the first
+	operand byte; 1 (default) skips operands entirely
+
 -i instruction
 	instruction at which to start search (inclusive)
 
@@ -205,7 +214,7 @@ Injector flags:
 
 ### Keys
 
-m: Mode - change the search mode (brute force, random, tunnel, or skipscan) for the sifter
+m: Mode - change the search mode (brute force, random, tunnel, skipscan, or uisfuzz) for the sifter
 
 q: Quit - exit the sifter
 

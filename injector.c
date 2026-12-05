@@ -43,6 +43,8 @@ struct {
 	 * the initial sigsegv will allow reception of the more descriptive signals) */
 	bool enable_null_access;
 	bool nx_support;
+	/* uisfuzz: values tested in the first operand byte, 1 skips operands */
+	int uis_samples;
 } config={
 	.allow_dup_prefix=false,
 	.max_prefix=0,
@@ -55,6 +57,7 @@ struct {
 	.core=0,
 	.enable_null_access=false,
 	.nx_support=true,
+	.uis_samples=1,
 };
 
 /* capstone */
@@ -75,12 +78,12 @@ csh capstone_handle;
 cs_insn *capstone_insn;
 #endif
 
-/* skipscan needs the operand layout (offsets of the displacement and immediate
- * fields), so it uses its own capstone handle with detail mode enabled; the
- * handle above stays without detail so that the other modes are not slowed
- * down */
-csh skipscan_handle;
-cs_insn *skipscan_insn;
+/* skipscan and uisfuzz need the operand layout (offsets of the displacement
+ * and immediate fields), so they use their own capstone handle with detail
+ * mode enabled; the handle above stays without detail so that the other modes
+ * are not slowed down */
+csh detail_handle;
+cs_insn *detail_insn;
 
 /* 32 vs 64 */
 
@@ -169,7 +172,7 @@ state_t inject_state={
 
 #define USE_TF true /* leave true, except when synthesizing some specific instructions */
 
-typedef enum { BRUTE, RAND, TUNNEL, DRIVEN, SKIPSCAN } search_mode_t;
+typedef enum { BRUTE, RAND, TUNNEL, DRIVEN, SKIPSCAN, UISFUZZ } search_mode_t;
 search_mode_t mode=TUNNEL;
 
 void* packet_buffer;
@@ -520,6 +523,7 @@ bool move_next_range(void)
 		case BRUTE:
 		case TUNNEL:
 		case SKIPSCAN:
+		case UISFUZZ:
 			pthread_mutex_lock(pool_mutex);
 			search_range.started=false;
 			if (memcmp(range_marker->bytes, total_range.end.bytes,
@@ -1068,8 +1072,8 @@ static bool skipscan_prefix_valid(void)
 }
 
 /* offsets of the first displacement and immediate byte of the executed
- * candidate, -1 when absent or unknown */
-static void skipscan_operands(int* disp, int* imm)
+ * candidate, -1 when absent or unknown; shared by skipscan and uisfuzz */
+static void operand_layout(int* disp, int* imm)
 {
 	const uint8_t* code=inj.i.bytes;
 	size_t code_size=MAX_INSN_LENGTH;
@@ -1078,18 +1082,18 @@ static void skipscan_operands(int* disp, int* imm)
 	*disp=-1;
 	*imm=-1;
 
-	if (!cs_disasm_iter(skipscan_handle, &code, &code_size, &address,
-				skipscan_insn)) {
+	if (!cs_disasm_iter(detail_handle, &code, &code_size, &address,
+				detail_insn)) {
 		return;
 	}
 	if ((int)address!=result.length) {
 		return;
 	}
-	if (skipscan_insn->detail->x86.encoding.disp_offset) {
-		*disp=skipscan_insn->detail->x86.encoding.disp_offset;
+	if (detail_insn->detail->x86.encoding.disp_offset) {
+		*disp=detail_insn->detail->x86.encoding.disp_offset;
 	}
-	if (skipscan_insn->detail->x86.encoding.imm_offset) {
-		*imm=skipscan_insn->detail->x86.encoding.imm_offset;
+	if (detail_insn->detail->x86.encoding.imm_offset) {
+		*imm=detail_insn->detail->x86.encoding.imm_offset;
 	}
 }
 
@@ -1111,7 +1115,7 @@ void skipscan_next(void)
 		int max_index=result.length-1;
 		bool deeper;
 
-		skipscan_operands(&disp, &imm);
+		operand_layout(&disp, &imm);
 		if (disp>=0 && disp<max_index) { max_index=disp; }
 		if (imm>=0 && imm<max_index) { max_index=imm; }
 
@@ -1140,6 +1144,77 @@ void skipscan_next(void)
 	 * constraints, so stepping at the current depth is enough */
 	while (inj.index>=0 && !skipscan_prefix_valid()) {
 		dfs_increment();
+	}
+}
+
+/* uisfuzz: Li et al., "UISFuzz: An Efficient Fuzzing Method for CPU
+ * Undocumented Instruction Searching", IEEE Access 7, 2019.
+ *
+ * sandsifter tunneling ("depth-first search based on instruction prefix
+ * matching") plus instruction format recognition: the displacement and
+ * immediate fields of an instruction known to the disassembler are either
+ * skipped or sampled (-U):
+ * - skip (-U1, default): the search never goes deeper than the byte before
+ *   the first operand byte, so operands are tested only with the values the
+ *   search reached them with (00), then the search backtracks (fig. 6)
+ * - sample (-U n, n>1): the first operand byte takes n evenly spaced values
+ *   0, 256/n, 2*256/n, ...; the paper leaves the choice of samples open
+ *
+ * prefixes are not treated specially, the generic -P / -D filter applies.
+ * like skipscan, the operand layout is trusted only when capstone agrees with
+ * the processor on the instruction length */
+
+/* advance the first operand byte to the next sample */
+static void uisfuzz_sample_increment(void)
+{
+	int v=inj.i.bytes[inj.index]+256/config.uis_samples;
+
+	if (v>0xff) {
+		inj.i.bytes[inj.index]=0xff;
+		dfs_increment();
+	}
+	else {
+		inj.i.bytes[inj.index]=v;
+	}
+}
+
+void uisfuzz_next(void)
+{
+	bool skipped=candidate_skipped;
+	candidate_skipped=false;
+
+	if (!search_range.started) {
+		init_inj(&search_range.start);
+		inj.index=search_range.start.len;
+	}
+	else if (skipped) {
+		dfs_increment();
+	}
+	else {
+		int disp, imm, first=-1;
+		int max_index=result.length-1;
+		bool sample=config.uis_samples>1;
+
+		operand_layout(&disp, &imm);
+		if (disp>=0) { first=disp; }
+		if (imm>=0 && (first<0 || imm<first)) { first=imm; }
+
+		if (first>=0) {
+			int cap=sample?first:first-1;
+			if (cap<max_index) { max_index=cap; }
+		}
+
+		if (result.length!=inj.last_len && inj.index<max_index) {
+			inj.index++;
+		}
+		inj.last_len=result.length;
+
+		if (sample && inj.index==first) {
+			uisfuzz_sample_increment();
+		}
+		else {
+			dfs_increment();
+		}
 	}
 }
 
@@ -1176,6 +1251,9 @@ bool move_next_instruction(void)
 			break;
 		case SKIPSCAN:
 			skipscan_next();
+			break;
+		case UISFUZZ:
+			uisfuzz_next();
 			break;
 		case DRIVEN:
 			i=MAX_INSN_LENGTH;
@@ -1265,6 +1343,7 @@ bool move_next_instruction(void)
 			return inj.index>=0;
 		case TUNNEL:
 		case SKIPSCAN:
+		case UISFUZZ:
 			return inj.index>=0;
 		case DRIVEN:
 			return true;
@@ -1284,6 +1363,7 @@ void give_result(FILE* f)
 				case BRUTE:
 				case TUNNEL:
 				case SKIPSCAN:
+				case UISFUZZ:
 				case RAND:
 				case DRIVEN:
 					sync_fprintf(f, " %s", expected_length==result.length?" ":".");
@@ -1358,8 +1438,8 @@ void give_result(FILE* f)
 
 void usage(void)
 {
-	printf("injector [-b|-r|-t|-k|-d] [-R|-T] [-x] [-0] [-D] [-N]\n");
-	printf("\t[-s seed] [-B brute_depth] [-P max_prefix]\n");
+	printf("injector [-b|-r|-t|-k|-u|-d] [-R|-T] [-x] [-0] [-D] [-N]\n");
+	printf("\t[-s seed] [-B brute_depth] [-P max_prefix] [-U samples]\n");
 	printf("\t[-i instruction] [-e instruction]\n");
 	printf("\t[-c core] [-X blacklist]\n");
 	printf("\t[-j jobs] [-l range_bytes]\n");
@@ -1368,7 +1448,7 @@ void usage(void)
 void help(void)
 {
 	printf("injector [OPTIONS...]\n");
-	printf("\t[-b|-r|-t|-k|-d] .... mode: brute, random, tunnel, skipscan, directed (default: tunnel)\n");
+	printf("\t[-b|-r|-t|-k|-u|-d]  mode: brute, random, tunnel, skipscan, uisfuzz, directed (default: tunnel)\n");
 	printf("\t[-R|-T] ............. output: raw, text (default: text)\n");
 	printf("\t[-x] ................ show tick (default: %d)\n", config.show_tick);
 	printf("\t[-0] ................ allow null dereference (requires sudo) (default: %d)\n", config.enable_null_access);
@@ -1377,6 +1457,7 @@ void help(void)
 	printf("\t[-s seed] ........... in random search, seed (default: time(0))\n");
 	printf("\t[-B brute_depth] .... in brute search, maximum search depth (default: %d)\n", config.brute_depth);
 	printf("\t[-P max_prefix] ..... maximum number of prefixes to search (default: %d)\n", config.max_prefix);
+	printf("\t[-U samples] ........ in uisfuzz search, values of the first operand byte to test, 1 skips operands (default: %d)\n", config.uis_samples);
 	printf("\t[-i instruction] .... instruction at which to start search, inclusive (default: 0)\n");
 	printf("\t[-e instruction] .... instruction at which to end search, exclusive (default: ff..ff)\n");
 	printf("\t[-c core] ........... core on which to perform search (default: any)\n");
@@ -1390,7 +1471,7 @@ void init_config(int argc, char** argv)
 	int c, i, j;
 	opterr=0;
 	bool seed_given=false;
-	while ((c=getopt(argc,argv,"?brtkdRTx0Ns:DB:P:S:i:e:c:X:j:l:"))!=-1) {
+	while ((c=getopt(argc,argv,"?brtkudRTx0Ns:DB:P:U:S:i:e:c:X:j:l:"))!=-1) {
 		switch (c) {
 			case '?':
 				help();
@@ -1407,6 +1488,16 @@ void init_config(int argc, char** argv)
 				break;
 			case 'k':
 				mode=SKIPSCAN;
+				break;
+			case 'u':
+				mode=UISFUZZ;
+				break;
+			case 'U':
+				sscanf(optarg, "%d", &config.uis_samples);
+				if (config.uis_samples<1 || config.uis_samples>256) {
+					printf("error: samples must be in 1..256\n");
+					exit(1);
+				}
 				break;
 			case 'd':
 				mode=DRIVEN;
@@ -1611,12 +1702,12 @@ int main(int argc, char** argv)
 	capstone_insn = cs_malloc(capstone_handle);
 #endif
 
-	if (mode==SKIPSCAN) {
-		if (cs_open(CS_ARCH_X86, CS_MODE, &skipscan_handle) != CS_ERR_OK) {
+	if (mode==SKIPSCAN || mode==UISFUZZ) {
+		if (cs_open(CS_ARCH_X86, CS_MODE, &detail_handle) != CS_ERR_OK) {
 			exit(1);
 		}
-		cs_option(skipscan_handle, CS_OPT_DETAIL, CS_OPT_ON);
-		skipscan_insn = cs_malloc(skipscan_handle);
+		cs_option(detail_handle, CS_OPT_DETAIL, CS_OPT_ON);
+		detail_insn = cs_malloc(detail_handle);
 	}
 
 	if (config.enable_null_access) {
@@ -1683,9 +1774,9 @@ int main(int argc, char** argv)
 	cs_close(&capstone_handle);
 #endif
 
-	if (mode==SKIPSCAN) {
-		cs_free(skipscan_insn, 1);
-		cs_close(&skipscan_handle);
+	if (mode==SKIPSCAN || mode==UISFUZZ) {
+		cs_free(detail_insn, 1);
+		cs_close(&detail_handle);
 	}
 
 	if (config.enable_null_access) {
